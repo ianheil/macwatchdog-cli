@@ -108,15 +108,9 @@ def check(
             raise typer.Exit(2)
 
     if output_format == "stream-json":
-        from .reports.snapshot import write_scan_history
-        summary = None
         for event in run_checks_streaming(selection):
             sys.stdout.write(json.dumps(event, default=str) + "\n")
             sys.stdout.flush()
-            if event.get("type") == "summary":
-                summary = event
-        if summary:
-            write_scan_history(summary)
         return
 
     if output_format == "text" and sys.stdout.isatty():

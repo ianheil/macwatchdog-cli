@@ -164,6 +164,9 @@ def _print_info(info: Any) -> None:
             elif item.startswith("# "):
                 # Tier/section header — orchid with ▸ marker, no bullet
                 console.print(f"    [tier]▸  {item[2:]}[/tier]")
+            elif item.startswith("! "):
+                # Alert item — yellow bullet, full-brightness text
+                console.print(f"    [sev.medium]•[/sev.medium] [sev.medium]{item[2:]}[/sev.medium]")
             elif item.startswith("  "):
                 # Sub-item under a tier — deeper indent, dim
                 console.print(f"         [dim]{item.strip()}[/dim]")

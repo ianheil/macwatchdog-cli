@@ -173,7 +173,7 @@ def run() -> None:
             _help()
 
         elif action in ("q", "12"):
-            ui.console.print("[bold green]Bark! Bark! Bark![/bold green]")
+            ui.console.print("[bold green]macWatchdog growls...[/bold green]")
             return
 
         else:

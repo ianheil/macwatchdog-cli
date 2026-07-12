@@ -54,6 +54,10 @@ def _system_crontabs() -> CheckResult | None:
     """Check /var/at/tabs for other users' crontabs (requires root)."""
     at_tabs = Path("/private/var/at/tabs")
     if not at_tabs.exists():
+        # As root we can confirm the directory doesn't exist → no system crontabs.
+        # As a non-root user we may not be able to see it, so skip silently.
+        if os.geteuid() == 0:
+            return CheckResult("System Crontabs", "OK", info="no entries")
         return None
     try:
         tabs = [t for t in at_tabs.iterdir() if t.is_file() and t.stat().st_size > 0]

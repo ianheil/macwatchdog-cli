@@ -79,8 +79,8 @@ def check_authorized_keys() -> CheckResult:
             label="SSH Authorized Keys",
             status="UNKNOWN",
             severity=Severity.LOW,
-            info=[f"# Could not read (run as root to inspect)"] + [f"  {p}" for p in unreadable],
-            tip="Run as root to check authorized_keys files on other accounts.",
+            info=[f"# Could not read all key files"] + [f"  {p}" for p in unreadable],
+            tip="macWatchdog checked the current user's SSH keys. Other accounts' keys couldn't be read on this scan.",
         )
 
     return CheckResult(

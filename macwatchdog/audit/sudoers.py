@@ -57,8 +57,8 @@ def check_sudoers() -> CheckResult:
                 label="Sudoers Configuration",
                 status="UNKNOWN",
                 severity=Severity.INFO,
-                info="Cannot read sudoers — requires root.",
-                tip="Run as root ('sudo macwatchdog') for a complete sudoers check.",
+                info="Cannot read sudoers file — requires elevated access.",
+                tip="macWatchdog couldn't audit sudoers on this scan. This check will be fully supported in a future update.",
             )
 
     if nopasswd:

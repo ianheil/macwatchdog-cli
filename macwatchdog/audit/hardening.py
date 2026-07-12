@@ -193,23 +193,25 @@ def check_guest_account() -> CheckResult:
 # -- Remote Apple Events ------------------------------------------------------
 
 def check_remote_apple_events() -> CheckResult:
-    result = run(["systemsetup", "-getremoteappleevents"], timeout=10)
-    stdout = result.stdout.strip()
-    # systemsetup prints an admin-error message to stdout on some macOS versions
-    # even when the exit code is 0 — detect and surface as UNKNOWN
-    if not result.ok or "administrator access" in stdout.lower() or "exiting" in stdout.lower():
+    # launchctl list <label> exits 0 if the AE server is loaded (enabled), 1 if not.
+    # Avoids systemsetup which is deprecated on macOS 15 and uses System Events
+    # internally, triggering a TCC automation permission dialog when run as root.
+    result = run(["launchctl", "list", "com.apple.AEServer"], timeout=10)
+
+    if result.missing:
         return CheckResult(
             label="Remote Apple Events",
             status="UNKNOWN",
             severity=Severity.INFO,
-            tip="Run as root ('sudo macwatchdog') to check Remote Apple Events state.",
+            tip="Couldn't verify Remote Apple Events state — check System Settings > General > Sharing.",
         )
-    enabled = stdout.lower().endswith("on")
+
+    enabled = result.ok  # exit 0 → AEServer loaded → Remote Apple Events enabled
     return CheckResult(
         label="Remote Apple Events",
         status="ALERT" if enabled else "OK",
         severity=Severity.MEDIUM if enabled else Severity.OK,
-        info=stdout if enabled else "",
+        info="enabled" if enabled else "disabled",
     )
 
 

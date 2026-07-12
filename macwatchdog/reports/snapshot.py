@@ -86,6 +86,13 @@ def write_scan_history(summary: dict[str, Any]) -> None:
     try:
         history_path.write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
         log_event("scan.recorded", scan_id=entry["scan_id"], score=entry["score"])
+    except PermissionError:
+        try:
+            history_path.unlink()
+            history_path.write_text(json.dumps(history[-1:], indent=2, default=str), encoding="utf-8")
+            log_event("scan.recorded", scan_id=entry["scan_id"], score=entry["score"])
+        except OSError:
+            pass
     except OSError:
         pass
 

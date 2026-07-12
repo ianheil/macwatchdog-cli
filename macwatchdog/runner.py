@@ -187,6 +187,7 @@ def flatten(report: dict[str, list[CheckResult]]) -> list[CheckResult]:
 
 
 def render_summary(report: dict[str, list[CheckResult]], *, elapsed: float | None = None) -> None:
+    import os
     from .scoring import compute_score, score_band
 
     all_results = flatten(report)
@@ -194,6 +195,7 @@ def render_summary(report: dict[str, list[CheckResult]], *, elapsed: float | Non
         return
 
     counts: Counter[Severity] = Counter(r.resolved_severity() for r in all_results)
+    unknown_count = sum(1 for r in all_results if r.status == "UNKNOWN")
     total = len(all_results)
     elapsed_str = f"  ·  {elapsed:.1f}s" if elapsed is not None else ""
 
@@ -222,6 +224,12 @@ def render_summary(report: dict[str, list[CheckResult]], *, elapsed: float | Non
 
     for left, right in pairs:
         console.print(f"    {_fmt(left)}        {_fmt(right)}")
+
+    if unknown_count and os.geteuid() != 0:
+        console.print(
+            f"\n  [dim]{unknown_count} check{'s' if unknown_count != 1 else ''} need root access — "
+            f"re-run with [bold]sudo macwatchdog[/bold] for complete results.[/dim]"
+        )
 
     print_rule()
     console.print()

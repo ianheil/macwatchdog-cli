@@ -37,8 +37,8 @@ class LoginItem:
         # AppleScript returns "(null)" for unresolved paths — treat as absent
         path = self.path if self.path and self.path != "(null)" else None
         if path:
-            return f"{self.name}  —  {path}"
-        return self.name
+            return f"{self.name}  —  {path}  [{self.kind} · {self.source}]"
+        return f"{self.name}  [{self.kind} · {self.source}]"
 
 
 def _classic_login_items() -> list[LoginItem]:

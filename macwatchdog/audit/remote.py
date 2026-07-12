@@ -1,4 +1,9 @@
-"""Remote login (SSH) check."""
+"""Remote login (SSH) check.
+
+Uses launchctl to check whether the com.openssh.sshd service is loaded.
+This avoids systemsetup, which is deprecated on macOS 15 (Sequoia) and
+internally uses System Events — triggering a TCC automation permission dialog.
+"""
 
 from __future__ import annotations
 
@@ -8,24 +13,19 @@ from ..severity import Severity
 
 
 def check_remote_management() -> CheckResult:
-    result = run(["systemsetup", "-getremotelogin"], timeout=10)
+    # launchctl list <label> exits 0 if the service is loaded, 1 if not.
+    # "Loaded" means Remote Login is enabled in System Settings.
+    result = run(["launchctl", "list", "com.openssh.sshd"], timeout=10)
+
     if result.missing:
         return CheckResult(
             label="Remote Login (SSH)",
             status="UNKNOWN",
             severity=Severity.INFO,
-            info=["`systemsetup` binary not found."],
+            info="`launchctl` binary not found.",
         )
-    output = (result.stdout or "").strip()
-    # systemsetup prints an admin-error to stdout on some macOS versions even with exit 0
-    if not output or "administrator access" in output.lower() or "exiting" in output.lower():
-        return CheckResult(
-            label="Remote Login (SSH)",
-            status="UNKNOWN",
-            severity=Severity.INFO,
-            tip="Run as root ('sudo macwatchdog') to check SSH remote login state.",
-        )
-    enabled = output.lower().rstrip(".").endswith("on")
+
+    enabled = result.ok  # exit 0 → service loaded → SSH enabled
     return CheckResult(
         label="Remote Login (SSH)",
         status="ALERT" if enabled else "OK",
