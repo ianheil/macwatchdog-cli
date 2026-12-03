@@ -10,32 +10,44 @@ Please do not open public issues for exploitable bugs before a fix ships.
 
 ## Threat model
 
-macWatchdog is a configuration auditor. It is worth being explicit about
-what it does with privilege and what it trusts, because security tools that
-get this wrong become the vulnerability themselves.
+macWatchdog is a configuration auditor. This is what it does with privilege
+and what it trusts.
 
 **The CLI (this repository)**
 
 - Makes no network requests. Every check reads local system state.
-- Never prompts for a password. Checks that need root return `UNKNOWN`
-  without it. The MDM and configuration-profile checks first try
+- Never prompts for a password. Some checks need root for complete
+  results. Without it, MDM and sudoers report `UNKNOWN`, but configuration
+  profiles, other accounts' SSH keys, remote login and remote Apple Events
+  can report a clean result they could not fully verify. Run with `sudo`
+  for a complete audit. The MDM and configuration-profile checks first try
   `sudo -n`, which only succeeds if sudo is already authorized without a
   prompt.
 - When run as root, it resolves tools from system directories only
-  (`PATH` is reset) and ignores `MACWATCHDOG_DATA_DIR` and `$HOME`. The
-  app's elevated scan does not touch the data directory at all.
+  (`PATH` is reset). The data directory path comes from the user database,
+  never from `MACWATCHDOG_DATA_DIR` or `$HOME`; `SUDO_UID`, or failing that
+  the owner of `$HOME`, only selects which user that is. The app's elevated
+  check does not touch the data directory.
 - Commands run under `sudo` that write data hand the data directory back
-  to the invoking user afterwards. That repair opens every path component
-  with `O_NOFOLLOW`, walks by file descriptor, and skips symlinks and
-  hard-linked files, so nothing planted in the directory can redirect the
-  chown elsewhere.
+  to the invoking user afterwards. That repair opens each component below
+  the home directory with `O_NOFOLLOW`, walks by file descriptor, and
+  skips symlinks and hard-linked files, so nothing planted in the directory
+  can redirect the chown elsewhere.
+- Known gap: files written into the data directory during a `sudo` run
+  (scan history, timeline, snapshots, quarantine backups) are opened by
+  path and are not yet hardened against symlinks planted there by a
+  process running as the same user. Avoid running data-writing commands
+  under `sudo` on a machine you suspect is compromised.
 - Parses attacker-influenceable files (launchd plists, JSON configs, shell
   profiles) with standard-library parsers only, and never executes or
   evaluates their contents.
-- The AI Agents checks report credentials by name and location. Values
-  found in MCP server env and header blocks, URLs and arguments are
-  redacted. Checks that list configuration lines (cron, sudoers,
-  authorized_keys) show those lines as they are on disk.
+- The AI Agents checks report credentials by name and location only. For
+  each MCP server the output shows its name, executable, package name (for
+  npx/uvx-style runners) and URL scheme and host; env and header values,
+  arguments, and URL paths and queries are never printed. Detecting a
+  credential in those fields is pattern-based and can miss one. Checks
+  that list configuration lines (cron, sudoers, authorized_keys) show
+  those lines as they are on disk.
 
 **The Mac app (binary distribution)**
 
@@ -53,18 +65,18 @@ runtime does not apply and the elevated scan is disabled.
 - The elevated scan never executes anything user-writable as root. A
   drag-installed app bundle is owned by the user, so the root shell first
   copies the entire bundle into a fresh root-owned directory, verifies the
-  copy's complete code signature — including the resource seal covering
-  the embedded Python engine — pinned to the developer Team ID, and only
-  then executes the copied engine. Tampering with the bundle before or
-  during the copy makes the verification fail closed. Builds without a
+  copy's complete code signature (including the resource seal covering
+  the embedded Python engine) pinned to the developer Team ID, and only
+  then executes the copied engine. If the bundle was tampered with before
+  or during the copy, verification fails and nothing runs. Builds without a
   Team ID signature (pre-notarization releases) have nothing to pin, so
   the elevated scan is disabled there entirely rather than run unverified
   code as root.
 - Updates are delivered by Sparkle 2 over HTTPS with EdDSA-signed
   appcasts; a substituted feed cannot deliver an installable update
   without the signing key.
-- The app makes exactly two kinds of network requests (update check,
-  license validation), both documented at
+- The app's network requests are update checks and downloads, and
+  license activation and validation for Pro, documented at
   https://macwatchdog.com/privacy/.
 
 ## Out of scope

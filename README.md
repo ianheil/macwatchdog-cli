@@ -117,7 +117,7 @@ macwatchdog remove-login-item "App Name"  # remove a classic login item
 
 **Environment variables:**
 
-- `MACWATCHDOG_DATA_DIR` — override the default data directory
+- `MACWATCHDOG_DATA_DIR`: override the default data directory (ignored when running as root)
 - `NO_COLOR` / `MACWATCHDOG_NO_COLOR=1` — disable colour output
 
 ### Severity tiers
