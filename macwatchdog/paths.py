@@ -33,10 +33,13 @@ def _owner_uid_gid(base: Path) -> tuple[int, int] | None:
     The uid only selects who receives ownership; which files are touched is
     decided by :func:`_open_data_dir_nofollow`, never by the environment.
     """
-    sudo_uid = os.environ.get("SUDO_UID")
-    if sudo_uid and sudo_uid.isdigit() and int(sudo_uid) != 0:
-        gid = os.environ.get("SUDO_GID")
-        return int(sudo_uid), int(gid) if gid and gid.isdigit() else -1
+    sudo_uid = os.environ.get("SUDO_UID", "")
+    if sudo_uid.isascii() and sudo_uid.isdecimal() and 0 < int(sudo_uid) < 2**31:
+        # The gid comes from the user database, never from SUDO_GID.
+        try:
+            return int(sudo_uid), pwd.getpwuid(int(sudo_uid)).pw_gid
+        except KeyError:
+            return None
     probe = base
     while probe != probe.parent:
         if probe.exists():
@@ -102,7 +105,7 @@ def _chown_entry(name: str, dir_fd: int, uid: int, gid: int) -> None:
         st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
             os.fchown(fd, uid, gid)
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         pass
     finally:
         os.close(fd)
@@ -124,7 +127,7 @@ def _restore_ownership(home: Path, uid: int, gid: int) -> None:
         for _root, dirs, files, root_fd in os.fwalk(".", dir_fd=base_fd, follow_symlinks=False):
             for name in dirs + files:
                 _chown_entry(name, root_fd, uid, gid)
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         pass
     finally:
         os.close(base_fd)

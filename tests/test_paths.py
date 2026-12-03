@@ -156,3 +156,14 @@ def test_owner_uid_skips_root_owned_existing_base(tmp_path, monkeypatch):
     parent = tmp_path.stat()
     expected = None if parent.st_uid == 0 else (parent.st_uid, parent.st_gid)
     assert paths._owner_uid_gid(base) == expected
+
+
+def test_sudo_env_garbage_does_not_crash_or_choose_gid(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths.os, "geteuid", lambda: 0)
+    for bad in ("\u00b2", "99999999999999999999", "-1", "abc", "0"):
+        monkeypatch.setenv("SUDO_UID", bad)
+        paths._owner_uid_gid(tmp_path / "x")  # must not raise
+    monkeypatch.setenv("SUDO_UID", str(os.getuid()))
+    monkeypatch.setenv("SUDO_GID", "4294967295")
+    import pwd
+    assert paths._owner_uid_gid(tmp_path) == (os.getuid(), pwd.getpwuid(os.getuid()).pw_gid)
