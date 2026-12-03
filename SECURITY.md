@@ -2,7 +2,10 @@
 
 ## Reporting a vulnerability
 
-Email **security@macwatchdog.com**. I aim to reply within a few days. Please include enough detail to reproduce; a proof of
+Report privately through GitHub:
+https://github.com/ianheil/macwatchdog-cli/security/advisories/new
+(the "Report a vulnerability" button on the Security tab). I aim to reply
+within a few days. Please include enough detail to reproduce; a proof of
 concept is welcome. There is no bounty program, but reports are credited in
 the changelog unless you prefer otherwise.
 
