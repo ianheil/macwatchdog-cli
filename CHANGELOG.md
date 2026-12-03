@@ -16,6 +16,7 @@ Adds checks for local AI agent and model-server configuration.
 - **Kexts restore path traversal (incomplete fix in 2.2.0)**: the 2.2.0 prefix check accepted paths such as `/Library/Extensions/../LaunchDaemons/x`. The restore target is now resolved and its parent must be `/Library/Extensions`.
 - **Root runs hardened**: `PATH` is reset to system directories, the data directory path comes from the user database rather than `MACWATCHDOG_DATA_DIR` or `$HOME`, and the app's elevated check no longer touches the data directory. Ownership repair after `sudo` runs now works by file descriptor with `O_NOFOLLOW` and skips symlinks and hard links.
 - Data-directory ownership is repaired when a previous elevated run already left it root-owned.
+- **SSH Authorized Keys**: key files are opened without following symlinks and must be regular files owned by the account or root, so a planted link cannot make an elevated scan print another file. Homes the scan cannot read now report UNKNOWN instead of "none found".
 
 ## 2.2.0 — 2026-06-05
 
