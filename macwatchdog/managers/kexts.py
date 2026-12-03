@@ -77,11 +77,13 @@ def restore_kexts(selected: list[Path]) -> tuple[list[str], list[str]]:
                 data = json.loads(meta.read_text(encoding="utf-8"))
                 candidate = Path(data["original_path"])
                 # Validate against path traversal: the meta sidecar lives in a
-                # user-writable directory. Constrain restore to /Library/Extensions/
-                # so a crafted .meta cannot redirect a root shutil.move() elsewhere.
-                if not str(candidate).startswith(str(_KEXT_DIR) + "/"):
+                # user-writable directory and this move runs as root. Resolve
+                # before checking — a prefix test alone passes
+                # "/Library/Extensions/../LaunchDaemons/evil.plist". The
+                # resolved path must sit directly in /Library/Extensions/.
+                target = candidate.resolve()
+                if target.parent != _KEXT_DIR:
                     raise ValueError(f"meta original_path outside kext dir: {candidate}")
-                target = candidate
             else:
                 target = _KEXT_DIR / src.name
             shutil.move(str(src), str(target))
