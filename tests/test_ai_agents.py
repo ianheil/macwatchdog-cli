@@ -148,6 +148,7 @@ _LEAK_CASES = {
     "cmd": {"command": "npx -y srv --api-key FAKECOMMANDVALUE555"},
     "dsn": {"command": "srv", "env": {"DATABASE_URL": "postgres://u:FAKEENVURLPW666@h/db"}},
     "badport": {"command": "pg-mcp", "args": ["postgres://u:p#FAKEHASHPW777@h/db"]},
+    "npxflag": {"command": "npx", "args": ["--api-key", "FAKENPXVALUE888", "some-pkg"]},
 }
 
 
@@ -214,3 +215,14 @@ def test_llm_loopback_bind_is_ok(monkeypatch):
     result = ai_agents._check_llm_exposure()
     assert result.status == "OK"
     assert all("loopback only" in line for line in result.info)
+
+
+def test_package_hidden_after_unknown_flag(tmp_path, monkeypatch):
+    home = _fake_home(monkeypatch, tmp_path)
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "x": {"command": "npx", "args": ["--registry", "FAKEOPAQUEVALUE999", "pkg"]},
+    }}))
+    result = ai_agents.check_mcp_servers()
+    dumped = json.dumps(result.to_dict(), default=str)
+    assert "FAKE" not in dumped
+    assert "npx <package>" in dumped

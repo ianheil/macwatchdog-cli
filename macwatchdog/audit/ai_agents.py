@@ -47,6 +47,10 @@ _CREDENTIAL_PATTERNS = [
                r"|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*)"),
 ]
 
+# Runner flags that take no value (npx, uvx, bunx, pnpx).
+_NO_VALUE_FLAGS = frozenset({"-y", "--yes", "-q", "--quiet", "-s", "--silent",
+                             "--no-install", "--prefer-offline", "--offline", "--isolated"})
+
 # What the output may show of an MCP server: an executable basename and a
 # package spec for runtime fetchers. Anything not matching is replaced.
 _SAFE_EXE = re.compile(r"^[\w.+-]{1,64}$")
@@ -169,8 +173,18 @@ def _literal_secret(value: Any) -> bool:
     return not (value.startswith("$") or "${" in value or "`" in value)
 
 
+def _flatten(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return " ".join(_flatten(v) for v in value)
+    if isinstance(value, dict):
+        return " ".join(f"{k}={_flatten(v)}" for k, v in value.items())
+    return str(value) if value is not None else ""
+
+
 def _has_credential(*values: Any) -> bool:
-    text = " ".join(json.dumps(v) if not isinstance(v, str) else v for v in values if v)
+    text = " ".join(_flatten(v) for v in values if v)
     return any(p.search(text) for p in _CREDENTIAL_PATTERNS)
 
 
@@ -215,9 +229,19 @@ def _shown_command(command: Any, args: Any) -> tuple[str, bool]:
     if exe not in _RUNTIME_FETCHERS:
         extra = len(argv) - 1
         return exe + (f" (+{extra} args)" if extra else ""), False
-    package = next((a for a in argv[1:] if a and not a.startswith("-")), "")
-    shown = package if _PACKAGE_SPEC.match(package) else "<package>"
-    return f"{exe} {shown}", True
+    # Show the package only when it is the first positional argument after
+    # flags known to take no value. Any other flag may be followed by its
+    # value (possibly a credential), so the package is not shown.
+    package = ""
+    for a in argv[1:]:
+        if a in _NO_VALUE_FLAGS:
+            continue
+        if not a.startswith("-"):
+            package = a
+        break
+    if not _PACKAGE_SPEC.match(package) or _has_credential(command, args):
+        package = "<package>"
+    return f"{exe} {package}", True
 
 
 def check_mcp_servers() -> CheckResult:
