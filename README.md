@@ -8,18 +8,19 @@ Privacy-focused macOS security auditor. Scans your system for persistence mechan
 
 ## What it checks
 
-28 checks across 8 categories:
+33 checks:
 
 | Category | Checks |
 |---|---|
 | **Identity & Enrollment** | MDM/DEP enrollment, SSH remote login, local admin group |
-| **Persistence** | Launch agents/daemons, login items, cron jobs, SSH authorized_keys |
+| **Persistence** | Launch agents/daemons, login items, cron jobs, SSH authorized_keys, missing quarantine attributes in Downloads |
 | **Privilege Escalation** | Sudoers NOPASSWD entries |
-| **Privacy & TCC** | TCC grants (camera, mic, screen recording, FDA), app privacy capabilities |
+| **Privacy & TCC** | TCC grants (camera, mic, screen recording, FDA), accessibility apps, app privacy capabilities, configuration profiles |
 | **Network** | Open ports/listeners, network interfaces |
 | **Hardware** | USB devices, kernel & system extensions |
 | **System Hardening** | SIP, Gatekeeper, XProtect, firewall + stealth, FileVault, auto-updates, screen sharing, remote Apple Events, guest account, Bluetooth, firmware password |
 | **Filesystem** | World-writable files in sensitive directories |
+| **AI Agents** | Installed agent tools, MCP servers (runtime-fetched, embedded credentials), Claude Code permission bypass, AI API keys in shell profiles, model servers on non-loopback addresses |
 
 Some checks need root for complete results. Run `sudo macwatchdog scan` for a full audit.
 
@@ -29,7 +30,7 @@ Some checks need root for complete results. Run `sudo macwatchdog scan` for a fu
 
 - **Security score** — a 0–100 score after every scan. SECURE / GOOD / AT RISK / VULNERABLE / CRITICAL bands.
 - **Inline format** — clean results like `[ OK ]  FileVault  —  encrypted`. Findings expand with detail bullets and actionable tips.
-- **Safe remediation with backups** — quarantine unsigned launch agents, remove login items, close open ports (SIGTERM → SIGKILL). Every action creates a backup you can restore.
+- **Safe remediation with backups** — quarantine unsigned launch agents, remove login items, close open ports (SIGTERM → SIGKILL). Quarantine and login-item removal can be restored; closing a port records a snapshot first.
 - **Forensics** — JSON snapshots of every check, diff between two snapshots, structured JSONL timeline of all actions taken.
 - **Machine-readable** — `macwatchdog scan --format json` and `macwatchdog export report.json` for pipelines and SIEM ingestion.
 - **Privacy-first** — no network requests, no telemetry. All data lives under `~/Library/Application Support/macwatchdog/`.

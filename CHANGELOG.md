@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.0 — 2026-08-30
+
+### New category: AI Agents
+
+Local AI coding agents and model servers are configuration surface like anything else on the machine, and are now audited the same way:
+
+- **AI Agent Tools** — inventory of installed agent tooling (Claude Code, Claude Desktop, Cursor, Windsurf, Continue, Aider, Ollama, LM Studio).
+- **MCP Servers** — enumerates MCP servers in the user-level Claude Code, Claude Desktop, Cursor, and Windsurf config files, including Claude Code's per-project entries in `~/.claude.json`. Project-local `.mcp.json` files are not scanned. Flags credentials embedded as literals in env or header blocks, URLs, or arguments (MEDIUM) and servers fetched at launch via npx/uvx-style runners (LOW, with a version-pinning tip). Credential values are redacted from output.
+- **Agent Permission Modes** — flags Claude Code user settings that disable command approval (`bypassPermissions`) or allow unrestricted shell rules such as `Bash(*)`.
+- **AI Credentials & Model Servers** — AI API keys exported as literals in shell profiles (reported by name and file, never value), and local model servers (Ollama, LM Studio) bound to any non-loopback address.
+
+### Fixes
+
+- **Kexts restore path traversal (incomplete fix in 2.2.0)**: the 2.2.0 prefix check accepted paths such as `/Library/Extensions/../LaunchDaemons/x`. The restore target is now resolved and its parent must be `/Library/Extensions`.
+- **Root runs hardened**: `PATH` is reset to system directories, `MACWATCHDOG_DATA_DIR` and `$HOME` are ignored, and the app's elevated check no longer touches the data directory. Ownership repair after `sudo` runs now works by file descriptor with `O_NOFOLLOW` and skips symlinks and hard links.
+- Data-directory ownership is repaired when a previous elevated run already left it root-owned.
+
 ## 2.2.0 — 2026-06-05
 
 ### New checks
