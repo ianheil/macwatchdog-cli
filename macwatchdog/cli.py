@@ -57,6 +57,13 @@ def main(
 ) -> None:
     severity = _apply_global_flags(no_color, min_severity)
     ctx.obj = {"min_severity": severity}
+    if os.geteuid() == 0:
+        # The environment of an elevated run may come from a less-privileged
+        # process; resolve tools only from system directories. Data-dir
+        # ownership repair happens lazily in paths.data_dir(), so commands
+        # that persist nothing (the GUI's elevated `check`) never touch the
+        # user-writable data dir as root.
+        os.environ["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
     if show_version:
         ui.console.print(f"macWatchdog [bold green]{__version__}[/bold green]")
         raise typer.Exit()
