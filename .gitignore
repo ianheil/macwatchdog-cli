@@ -32,3 +32,5 @@ timeline.jsonl
 auto_remove_watchlist.json
 report.txt
 report.json
+
+.venv-build/
