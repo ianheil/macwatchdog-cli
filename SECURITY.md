@@ -17,9 +17,9 @@ and what it trusts.
 
 - Makes no network requests. Every check reads local system state.
 - Never prompts for a password. Some checks need root for complete
-  results. Without it, MDM and sudoers report `UNKNOWN`, but configuration
-  profiles, other accounts' SSH keys, remote login and remote Apple Events
-  can report a clean result they could not fully verify. Run with `sudo`
+  results. Without it, MDM, sudoers and SSH authorized_keys report
+  `UNKNOWN`, but configuration profiles, remote login and remote Apple
+  Events can report a clean result they could not fully verify. Run with `sudo`
   for a complete audit. The MDM and configuration-profile checks first try
   `sudo -n`, which only succeeds if sudo is already authorized without a
   prompt.
