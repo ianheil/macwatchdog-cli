@@ -5,14 +5,16 @@ model servers are a new attack surface: MCP servers run arbitrary commands
 with the user's privileges, agent permission modes can disable approval
 prompts, and API keys tend to accumulate in dotfiles. These checks audit
 that configuration the same way the rest of macWatchdog audits launchd or
-TCC — everything is read locally, and secret *values* are never included
-in results, only their names and locations.
+TCC. Everything is read locally. Results name credentials and where they
+are; MCP server output is limited to name, executable, package and URL host,
+so env/header values, arguments and URL paths are never printed.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from urllib.parse import urlsplit
 from typing import Any, Iterable
@@ -24,26 +26,31 @@ from ..severity import Severity
 # Commands that download and execute a package at MCP-server start time.
 _RUNTIME_FETCHERS = frozenset({"npx", "uvx", "bunx", "pnpx"})
 
-# Env var names in MCP server blocks that indicate an embedded credential.
+# Env var / header names that indicate an embedded credential.
 _SECRET_NAME = re.compile(
-    r"(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE_?KEY|ACCESS_?KEY|(^|[_-])KEY$)",
+    r"(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH_?TOKEN|AUTHORIZATION"
+    r"|COOKIE|PRIVATE_?KEY|ACCESS_?KEY|(^|[_-])KEY$|(^|[_-])PAT$|DSN$)",
     re.IGNORECASE,
 )
 
-# Command-line flags whose value (next arg, or after "=") is a credential.
-_SECRET_FLAG = re.compile(
-    r"^--?([\w-]*(key|token|secret|password|passwd|auth|credential)[\w-]*|header|H)$",
-    re.IGNORECASE,
-)
+# Credential patterns searched anywhere in an MCP server's command, args and
+# URL. Detection only: those fields are never printed, so a miss here means a
+# missed alert, not a leak.
+_CREDENTIAL_PATTERNS = [
+    re.compile(r"://[^/\s@:]*:[^/\s@]+@"),                       # URL userinfo with password
+    re.compile(r"[?&;][\w.-]*(key|token|secret|password|passwd|auth|sig)[\w.-]*=[^&\s]+", re.I),
+    re.compile(r"\b[\w-]*(api[_-]?key|token|secret|password|passwd)[\w-]*\s*[=:]\s*[^\s\-$][^\s]*", re.I),
+    re.compile(r"(^|\s)--?(api[_-]?key|token|access[_-]token|auth[_-]token|secret|password|passwd|pat|bearer)(\s+|=)[^\s\-$]", re.I),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"\b(sk-[A-Za-z0-9_-]{8,}|sk_(live|test)_\w{8,}|ghp_\w{20,}|gho_\w{20,}|github_pat_\w{20,}"
+               r"|glpat-[\w-]{16,}|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,}|hf_\w{20,}"
+               r"|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*)"),
+]
 
-# Values that look like a credential on their own: well-known prefixes, or a
-# long unbroken run of base64/hex-ish characters.
-_TOKEN_LIKE = re.compile(
-    r"^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abposr]-|AKIA|AIza|hf_|Bearer\s)"
-    r"|^(?!/)[A-Za-z0-9_\-+/=]{32,}$",
-)
-
-_REDACTED = "<redacted>"
+# What the output may show of an MCP server: an executable basename and a
+# package spec for runtime fetchers. Anything not matching is replaced.
+_SAFE_EXE = re.compile(r"^[\w.+-]{1,64}$")
+_PACKAGE_SPEC = re.compile(r"^(@[a-z0-9][\w.-]{0,63}/)?[a-z0-9][\w.-]{0,127}(@[\w.^~<>=*-]{1,32})?$", re.I)
 
 # AI-vendor prefixes we look for in shell profiles (paired with _SECRET_NAME).
 _AI_VENDOR = re.compile(
@@ -117,7 +124,8 @@ def check_ai_agent_inventory() -> CheckResult:
         label="AI Agent Tools", status="INFO",
         info=found, category="AI Agents",
         tip="Each agent tool can run commands and read files as you. The checks "
-            "below audit their server configurations and permission modes.",
+            "below audit MCP servers for Claude Code, Claude Desktop, Cursor and "
+            "Windsurf, and Claude Code permission modes.",
     )
 
 
@@ -156,61 +164,60 @@ def _literal_secret(value: Any) -> bool:
     rather than a reference the shell resolves at runtime."""
     if not isinstance(value, str) or len(value) < 8:
         return False
+    if value.startswith(("/", "~/", "./")):
+        return False  # a path to a credentials file, not the credential
     return not (value.startswith("$") or "${" in value or "`" in value)
 
 
-def _redact_url(url: str) -> tuple[str, bool]:
-    """Strip userinfo, query and fragment from a URL. Returns the redacted
-    URL and whether anything was removed."""
+def _has_credential(*values: Any) -> bool:
+    text = " ".join(json.dumps(v) if not isinstance(v, str) else v for v in values if v)
+    return any(p.search(text) for p in _CREDENTIAL_PATTERNS)
+
+
+def _shown_url(url: Any) -> str:
+    """scheme://host[:port] only. Paths, queries and userinfo can carry
+    tokens (e.g. per-user MCP endpoint URLs), so they are never shown."""
+    if not isinstance(url, str):
+        return "<url>"
     try:
         parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
     except ValueError:
-        return _REDACTED, True
-    if not parts.scheme or not parts.netloc:
-        return url, False
-    host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
-    removed = bool(parts.username or parts.password or parts.query or parts.fragment)
-    shown = f"{parts.scheme}://{'<redacted>@' if (parts.username or parts.password) else ''}{host}{parts.path}"
-    if parts.query or parts.fragment:
-        shown += "?<redacted>"
-    return shown, removed
+        return "<url>"
+    if not parts.scheme or not host or not re.fullmatch(r"[\w.:-]+", host):
+        return "<url>"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
 
 
-def _redact_args(args: list[Any]) -> tuple[list[str], bool]:
-    """Redact credential-bearing values from an MCP server's argv. Returns
-    the redacted args and whether any credential was found."""
-    out: list[str] = []
-    found = False
-    redact_next = False
-    for raw in args:
-        arg = str(raw)
-        if redact_next:
-            out.append(_REDACTED)
-            found = True
-            redact_next = False
-            continue
-        flag, eq, value = arg.partition("=")
-        if _SECRET_FLAG.match(flag):
-            if eq:
-                out.append(f"{flag}={_REDACTED}")
-                found = True
-            else:
-                out.append(arg)
-                redact_next = True
-            continue
-        if "://" in arg:
-            shown, removed = _redact_url(arg)
-            out.append(shown)
-            found = found or removed
-            continue
-        if _TOKEN_LIKE.search(arg):
-            out.append(_REDACTED)
-            found = True
-            continue
-        out.append(arg)
-    return out, found
+def _shown_command(command: Any, args: Any) -> tuple[str, bool]:
+    """Executable basename, plus the package for runtime fetchers. Returns
+    the display string and whether the command is a runtime fetcher."""
+    argv: list[str] = []
+    if isinstance(command, list):
+        argv = [str(c) for c in command]
+    elif isinstance(command, str):
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            argv = command.split()
+    if isinstance(args, list):
+        argv += [a if isinstance(a, str) else "" for a in args]
+    elif isinstance(args, str):
+        argv.append(args)
+    if not argv:
+        return "<command>", False
+    exe = Path(argv[0]).name
+    if not _SAFE_EXE.match(exe):
+        return "<command>", False
+    if exe not in _RUNTIME_FETCHERS:
+        extra = len(argv) - 1
+        return exe + (f" (+{extra} args)" if extra else ""), False
+    package = next((a for a in argv[1:] if a and not a.startswith("-")), "")
+    shown = package if _PACKAGE_SPEC.match(package) else "<package>"
+    return f"{exe} {shown}", True
 
 
 def check_mcp_servers() -> CheckResult:
@@ -225,8 +232,9 @@ def check_mcp_servers() -> CheckResult:
         if config is None:
             continue
         for name, spec in _iter_mcp_servers(config):
-            command = str(spec.get("command", "") or "")
-            url = str(spec.get("url", "") or "")
+            command = spec.get("command")
+            args = spec.get("args")
+            url = spec.get("url") or spec.get("serverUrl") or spec.get("httpUrl")
             key = f"{name}|{json.dumps(spec, sort_keys=True, default=str)}"
             if key in seen:
                 continue
@@ -234,44 +242,41 @@ def check_mcp_servers() -> CheckResult:
 
             where = _tilde(path)
             if url:
-                shown_url, url_secret = _redact_url(url)
-                entries.append(f"{name}: remote {shown_url}  [{where}]")
-                if url_secret:
-                    embedded_secrets.append(f"{name}: credential in URL  [{where}]")
+                entries.append(f"{name}: remote {_shown_url(url)}  [{where}]")
             else:
-                args = spec.get("args") or []
-                if not isinstance(args, list):
-                    args = [args]
-                shown_args, arg_secret = _redact_args(args)
-                more = f" (+{len(shown_args) - 3} more)" if len(shown_args) > 3 else ""
-                shown = " ".join([command, *shown_args[:3]]).strip() + more
+                shown, fetched = _shown_command(command, args)
                 entries.append(f"{name}: {shown}  [{where}]")
-                if arg_secret:
-                    embedded_secrets.append(f"{name}: credential in args  [{where}]")
-                if Path(command).name in _RUNTIME_FETCHERS:
+                if fetched:
                     runtime_fetched.append(name)
+            if _has_credential(command, args, url):
+                embedded_secrets.append(f"{name}: in command, args or URL  [{where}]")
 
             for block in ("env", "headers"):
                 values = spec.get(block)
                 if isinstance(values, dict):
                     for var, value in values.items():
-                        if _SECRET_NAME.search(str(var)) and _literal_secret(value):
+                        named = _SECRET_NAME.search(str(var)) and _literal_secret(value)
+                        if named or _has_credential(value):
                             embedded_secrets.append(f"{name}: {block} {var}  [{where}]")
 
     if not entries:
         return CheckResult(
             label="MCP Servers", status="OK",
-            info="no MCP servers configured", category="AI Agents",
+            info="no MCP servers in user-level Claude Code, Claude Desktop, Cursor or Windsurf configs",
+            category="AI Agents",
         )
 
     if embedded_secrets:
         return CheckResult(
             label="MCP Servers", status="ALERT",
-            info=[f"credential stored in config — {s}" for s in embedded_secrets] + entries,
+            info=[f"credential stored in config: {s}" for s in embedded_secrets] + entries,
             category="AI Agents",
             tip="MCP config files are plain JSON readable by any process running "
-                "as you. Move credentials to the keychain or an env reference, "
-                "and treat each server as code that runs with your privileges.",
+                "as you. Rotate exposed keys and keep credentials out of the config "
+                "where the client supports that. Treat each server as code that runs "
+                "with your privileges."
+                + (f" Also fetched at launch, unpinned: {', '.join(sorted(runtime_fetched))}."
+                   if runtime_fetched else ""),
         )
     if runtime_fetched:
         return CheckResult(
@@ -279,7 +284,7 @@ def check_mcp_servers() -> CheckResult:
             info=entries, category="AI Agents",
             tip=f"{len(runtime_fetched)} server(s) are fetched at launch "
                 f"({', '.join(sorted(runtime_fetched))}) via npx/uvx-style runners: "
-                "each start pulls the current package version. Pin versions or "
+                "each start may pull a new package version unless pinned. Pin versions or "
                 "install locally to control what actually runs.",
         )
     return CheckResult(
@@ -392,7 +397,7 @@ def _check_shell_profile_keys() -> CheckResult:
 
 
 def _check_llm_exposure() -> CheckResult:
-    result = run(["lsof", "-i", "-n", "-P"], timeout=15)
+    result = run(["lsof", "+c", "0", "-i", "-n", "-P"], timeout=15)
     if not result.ok:
         return CheckResult(
             label="Local Model Servers", status="UNKNOWN",
@@ -407,7 +412,7 @@ def _check_llm_exposure() -> CheckResult:
         parts = line.split()
         if len(parts) < 9:
             continue
-        proc_name, addr_port = parts[0].lower(), parts[8]
+        proc_name, addr_port = parts[0].replace("\\x20", " ").lower(), parts[8]
         addr, _, port = addr_port.rpartition(":")
         is_llm = port in _LLM_PORTS or any(p in proc_name for p in _LLM_PROCS)
         if not is_llm:
@@ -436,7 +441,9 @@ def _check_llm_exposure() -> CheckResult:
         )
     return CheckResult(
         label="Local Model Servers", status="OK",
-        info="no local model servers listening", category="AI Agents",
+        info="no model server found on ports 11434/1234 or by process name "
+             "(without root, only your own processes are visible)",
+        category="AI Agents",
     )
 
 

@@ -160,7 +160,7 @@ CHECKS: tuple[RegisteredCheck, ...] = (
     RegisteredCheck("AI Agent Tools", check_ai_agent_inventory, "AI Agents",
         description="Installed AI coding agents and local model tooling"),
     RegisteredCheck("MCP Servers", check_mcp_servers, "AI Agents",
-        description="Configured MCP servers — runtime-fetched servers and embedded credentials"),
+        description="Configured MCP servers: runtime-fetched servers and embedded credentials"),
     RegisteredCheck("Agent Permission Modes", check_agent_permission_modes, "AI Agents",
         description="Claude Code user settings that disable command approval"),
     RegisteredCheck("AI Credentials & Model Servers", check_ai_credentials_and_exposure, "AI Agents",

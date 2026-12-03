@@ -135,45 +135,59 @@ def test_shell_profile_reference_ignored(tmp_path, monkeypatch):
     assert ai_agents._check_shell_profile_keys().status == "OK"
 
 
-def test_mcp_credentials_in_url_args_headers_are_redacted(tmp_path, monkeypatch):
+_LEAK_CASES = {
+    "remote": {"url": "https://api.example.com/mcp?api_key=FAKEQUERYTOKEN123"},
+    "pathtok": {"url": "https://mcp.example.com/api/mcp/s/FAKEPATHTOKEN0123456789/mcp"},
+    "pg": {"command": "pg-mcp", "args": ["postgres://u:FAKEUSERPASS456@db.local/x"]},
+    "pgflag": {"command": "pg-mcp", "args": ["--url=https://u:FAKEFLAGURLPW@db.example/x"]},
+    "cli": {"command": "tool", "args": ["--api-key", "FAKEFLAGVALUE789", "--token=FAKEEQUALSVALUE000"]},
+    "hdr": {"command": "mcp-remote", "args": ["--header", "Authorization: Bearer FAKEBEARERVALUE111"]},
+    "raw": {"command": "tool2", "args": ["sk-FAKEPREFIXVALUE222"]},
+    "h2": {"url": "https://h.example.com/mcp", "headers": {"Authorization": "Bearer FAKEHEADERVALUE333"}},
+    "shell": {"command": "bash", "args": ["-c", "OPENAI_API_KEY=sk-FAKESHELLVALUE444 npx srv"]},
+    "cmd": {"command": "npx -y srv --api-key FAKECOMMANDVALUE555"},
+    "dsn": {"command": "srv", "env": {"DATABASE_URL": "postgres://u:FAKEENVURLPW666@h/db"}},
+    "badport": {"command": "pg-mcp", "args": ["postgres://u:p#FAKEHASHPW777@h/db"]},
+}
+
+
+def test_mcp_credentials_never_printed(tmp_path, monkeypatch):
     home = _fake_home(monkeypatch, tmp_path)
-    secrets = [
-        "FAKEQUERYTOKEN123",
-        "FAKEUSERPASS456",
-        "FAKEFLAGVALUE789",
-        "FAKEEQUALSVALUE000",
-        "FAKEBEARERVALUE111",
-        "sk-FAKEPREFIXVALUE222",
-        "FAKEHEADERVALUE333",
-    ]
-    (home / ".claude.json").write_text(json.dumps({
-        "mcpServers": {
-            "remote": {"url": "https://api.example.com/mcp?api_key=FAKEQUERYTOKEN123"},
-            "pg": {"command": "pg-mcp", "args": ["postgres://u:FAKEUSERPASS456@db.local/x"]},
-            "cli": {"command": "tool", "args": ["--api-key", "FAKEFLAGVALUE789", "--token=FAKEEQUALSVALUE000"]},
-            "hdr": {"command": "mcp-remote", "args": ["--header", "Authorization: Bearer FAKEBEARERVALUE111"]},
-            "raw": {"command": "tool2", "args": ["sk-FAKEPREFIXVALUE222"]},
-            "h2": {"url": "https://h.example.com/mcp", "headers": {"Authorization": "Bearer FAKEHEADERVALUE333"}},
-        },
-    }))
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": _LEAK_CASES}))
     result = ai_agents.check_mcp_servers()
     assert result.status == "ALERT"
     dumped = json.dumps(result.to_dict(), default=str)
-    for secret in secrets:
-        assert secret not in dumped
-    for name in ("remote", "pg", "cli", "hdr", "raw", "h2"):
-        assert any(line.startswith(f"credential stored in config — {name}:") for line in result.info), name
+    assert "FAKE" not in dumped
+    alerted = {line.split(": ", 1)[1].split(":", 1)[0] for line in result.info
+               if line.startswith("credential stored in config")}
+    # "pathtok" has no detectable pattern: not alerted, but still not printed.
+    assert alerted >= set(_LEAK_CASES) - {"pathtok"}
 
 
-def test_mcp_plain_args_and_paths_kept(tmp_path, monkeypatch):
+def test_mcp_display_shows_exe_and_package_only(tmp_path, monkeypatch):
     home = _fake_home(monkeypatch, tmp_path)
-    path_arg = "/Users/x/projects/some-very-long-directory-name/server"
-    (home / ".claude.json").write_text(json.dumps({
-        "mcpServers": {"fs": {"command": "node", "args": [path_arg, "--port", "8080"]}},
-    }))
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "gh": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@1.2.3"]},
+        "fs": {"command": "/usr/local/bin/node", "args": ["/Users/x/srv/index.js", "--port", "8080"]},
+        "web": {"serverUrl": "https://mcp.example.com:8443/sse?transport=sse"},
+    }}))
     result = ai_agents.check_mcp_servers()
-    assert result.status == "INFO"
-    assert any(path_arg in line for line in result.info)
+    assert result.status == "SUGGESTION"
+    info = " | ".join(result.info)
+    assert "npx @modelcontextprotocol/server-github@1.2.3" in info
+    assert "fs: node (+3 args)" in info
+    assert "web: remote https://mcp.example.com:8443  [" in info
+
+
+def test_mcp_harmless_flags_not_alerted(tmp_path, monkeypatch):
+    home = _fake_home(monkeypatch, tmp_path)
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "a": {"command": "srv", "args": ["-h", "localhost", "--max-tokens", "4096", "--no-auth",
+                                         "--key-file", "/Users/x/k.pem", "--transport", "sse"]},
+        "b": {"command": "srv", "env": {"GOOGLE_APPLICATION_CREDENTIALS": "/Users/x/creds.json",
+                                        "AUTH_MODE": "interactive"}},
+    }}))
+    assert ai_agents.check_mcp_servers().status == "INFO"
 
 
 def _fake_lsof(monkeypatch, lines):
