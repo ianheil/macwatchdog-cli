@@ -7,6 +7,8 @@ passwordless SSH access and is a high-priority finding.
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 from ..result import CheckResult
@@ -26,15 +28,49 @@ def _home_dirs() -> list[Path]:
     return candidates
 
 
-def _read_keys(ak_path: Path) -> list[str]:
-    """Read non-comment lines from an authorized_keys file.
+_MAX_KEYS_BYTES = 1 << 20
 
-    Raises PermissionError if the file is unreadable — callers surface this
-    rather than silently treating it as empty (which would hide root's keys
-    when running as a standard user).
+
+def _read_keys(home: Path) -> list[str] | None:
+    """Read non-comment lines from ``home/.ssh/authorized_keys``.
+
+    This check runs as root in the elevated scan over directories users
+    control, so ``.ssh`` and the file are opened with O_NOFOLLOW, the file
+    must be a regular file owned by the home's owner or root, and the read
+    is capped. Returns None if there is no such file. Raises
+    PermissionError if it exists but cannot be read, so callers can surface
+    it rather than treat it as empty.
     """
+    try:
+        home_uid = os.stat(home).st_uid
+        ssh_fd = os.open(home / ".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        raise
+    except OSError:
+        return None  # .ssh is a symlink or not a directory
+    try:
+        try:
+            fd = os.open("authorized_keys", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=ssh_fd)
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            raise
+        except OSError:
+            return None  # symlink
+    finally:
+        os.close(ssh_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (home_uid, 0):
+            return None
+        data = os.read(fd, _MAX_KEYS_BYTES)
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8", errors="replace")
     return [
-        ln.strip() for ln in ak_path.read_text(errors="replace").splitlines()
+        ln.strip() for ln in text.splitlines()
         if ln.strip() and not ln.strip().startswith("#")
     ]
 
@@ -45,10 +81,8 @@ def check_authorized_keys() -> CheckResult:
 
     for home in _home_dirs():
         ak = home / ".ssh" / "authorized_keys"
-        if not ak.exists():
-            continue
         try:
-            keys = _read_keys(ak)
+            keys = _read_keys(home)
         except PermissionError:
             # File exists but is unreadable (likely root's directory).
             # Surface as a note rather than silently skipping it.
