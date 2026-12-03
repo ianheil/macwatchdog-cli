@@ -1,0 +1,445 @@
+"""Local AI agent and MCP configuration audit.
+
+AI coding agents (Claude Code, Cursor, Windsurf, Claude Desktop) and local
+model servers are a new attack surface: MCP servers run arbitrary commands
+with the user's privileges, agent permission modes can disable approval
+prompts, and API keys tend to accumulate in dotfiles. These checks audit
+that configuration the same way the rest of macWatchdog audits launchd or
+TCC — everything is read locally, and secret *values* are never included
+in results, only their names and locations.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from urllib.parse import urlsplit
+from typing import Any, Iterable
+
+from ..proc import run
+from ..result import CheckResult
+from ..severity import Severity
+
+# Commands that download and execute a package at MCP-server start time.
+_RUNTIME_FETCHERS = frozenset({"npx", "uvx", "bunx", "pnpx"})
+
+# Env var names in MCP server blocks that indicate an embedded credential.
+_SECRET_NAME = re.compile(
+    r"(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE_?KEY|ACCESS_?KEY|(^|[_-])KEY$)",
+    re.IGNORECASE,
+)
+
+# Command-line flags whose value (next arg, or after "=") is a credential.
+_SECRET_FLAG = re.compile(
+    r"^--?([\w-]*(key|token|secret|password|passwd|auth|credential)[\w-]*|header|H)$",
+    re.IGNORECASE,
+)
+
+# Values that look like a credential on their own: well-known prefixes, or a
+# long unbroken run of base64/hex-ish characters.
+_TOKEN_LIKE = re.compile(
+    r"^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abposr]-|AKIA|AIza|hf_|Bearer\s)"
+    r"|^(?!/)[A-Za-z0-9_\-+/=]{32,}$",
+)
+
+_REDACTED = "<redacted>"
+
+# AI-vendor prefixes we look for in shell profiles (paired with _SECRET_NAME).
+_AI_VENDOR = re.compile(
+    r"(ANTHROPIC|OPENAI|OPENROUTER|GEMINI|GOOGLE_AI|MISTRAL|GROQ|COHERE|TOGETHER"
+    r"|DEEPSEEK|XAI|HUGGING|HF_|PERPLEXITY|REPLICATE|STABILITY|ELEVENLABS)",
+)
+
+_SHELL_PROFILES = (".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile")
+
+# Ports and process names of common local model servers.
+_LLM_PORTS = {"11434": "Ollama", "1234": "LM Studio"}
+_LLM_PROCS = ("ollama", "lmstudio", "lm studio", "llama", "vllm", "koboldcpp")
+
+_LOOPBACK_ADDRS = {"localhost", "[::1]", "::1"}
+
+
+def _is_loopback(addr: str) -> bool:
+    """True only for loopback binds. Anything else (wildcard, LAN, VPN or
+    Tailscale address) is reachable from outside this Mac."""
+    a = addr.lower()
+    return a in _LOOPBACK_ADDRS or a.startswith("127.") or a.startswith("[::ffff:127.")
+
+
+_APPLICATIONS = Path("/Applications")
+
+
+def _home() -> Path:
+    return Path.home()
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _tilde(path: Path) -> str:
+    try:
+        return "~/" + str(path.relative_to(_home()))
+    except ValueError:
+        return str(path)
+
+
+# --------------------------------------------------------------------------
+# Check 1: inventory of installed agent tooling
+
+
+def check_ai_agent_inventory() -> CheckResult:
+    """List AI agent tools present on this Mac."""
+    home = _home()
+    candidates: list[tuple[str, Path]] = [
+        ("Claude Code", home / ".claude"),
+        ("Claude Desktop", _APPLICATIONS / "Claude.app"),
+        ("Cursor", _APPLICATIONS / "Cursor.app"),
+        ("Cursor CLI/config", home / ".cursor"),
+        ("Windsurf", _APPLICATIONS / "Windsurf.app"),
+        ("Continue", home / ".continue"),
+        ("Aider", home / ".aider.conf.yml"),
+        ("Ollama", home / ".ollama"),
+        ("LM Studio", home / ".lmstudio"),
+    ]
+    found = [f"{name}  ({_tilde(path)})" for name, path in candidates if path.exists()]
+    if not found:
+        return CheckResult(
+            label="AI Agent Tools", status="OK",
+            info="no AI agent tools detected", category="AI Agents",
+        )
+    return CheckResult(
+        label="AI Agent Tools", status="INFO",
+        info=found, category="AI Agents",
+        tip="Each agent tool can run commands and read files as you. The checks "
+            "below audit their server configurations and permission modes.",
+    )
+
+
+# --------------------------------------------------------------------------
+# Check 2: MCP server configurations
+
+
+def _mcp_config_files() -> list[Path]:
+    home = _home()
+    return [
+        home / ".claude.json",
+        home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+        home / ".cursor" / "mcp.json",
+        home / ".codeium" / "windsurf" / "mcp_config.json",
+    ]
+
+
+def _iter_mcp_servers(config: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
+    servers = config.get("mcpServers")
+    if isinstance(servers, dict):
+        for name, spec in servers.items():
+            if isinstance(spec, dict):
+                yield name, spec
+    # Claude Code keeps per-project servers under "projects".
+    projects = config.get("projects")
+    if isinstance(projects, dict):
+        for proj in projects.values():
+            if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict):
+                for name, spec in proj["mcpServers"].items():
+                    if isinstance(spec, dict):
+                        yield name, spec
+
+
+def _literal_secret(value: Any) -> bool:
+    """True when an env value looks like an embedded literal credential
+    rather than a reference the shell resolves at runtime."""
+    if not isinstance(value, str) or len(value) < 8:
+        return False
+    return not (value.startswith("$") or "${" in value or "`" in value)
+
+
+def _redact_url(url: str) -> tuple[str, bool]:
+    """Strip userinfo, query and fragment from a URL. Returns the redacted
+    URL and whether anything was removed."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _REDACTED, True
+    if not parts.scheme or not parts.netloc:
+        return url, False
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    removed = bool(parts.username or parts.password or parts.query or parts.fragment)
+    shown = f"{parts.scheme}://{'<redacted>@' if (parts.username or parts.password) else ''}{host}{parts.path}"
+    if parts.query or parts.fragment:
+        shown += "?<redacted>"
+    return shown, removed
+
+
+def _redact_args(args: list[Any]) -> tuple[list[str], bool]:
+    """Redact credential-bearing values from an MCP server's argv. Returns
+    the redacted args and whether any credential was found."""
+    out: list[str] = []
+    found = False
+    redact_next = False
+    for raw in args:
+        arg = str(raw)
+        if redact_next:
+            out.append(_REDACTED)
+            found = True
+            redact_next = False
+            continue
+        flag, eq, value = arg.partition("=")
+        if _SECRET_FLAG.match(flag):
+            if eq:
+                out.append(f"{flag}={_REDACTED}")
+                found = True
+            else:
+                out.append(arg)
+                redact_next = True
+            continue
+        if "://" in arg:
+            shown, removed = _redact_url(arg)
+            out.append(shown)
+            found = found or removed
+            continue
+        if _TOKEN_LIKE.search(arg):
+            out.append(_REDACTED)
+            found = True
+            continue
+        out.append(arg)
+    return out, found
+
+
+def check_mcp_servers() -> CheckResult:
+    """Enumerate configured MCP servers and flag risky patterns."""
+    entries: list[str] = []
+    runtime_fetched: list[str] = []
+    embedded_secrets: list[str] = []
+    seen: set[str] = set()
+
+    for path in _mcp_config_files():
+        config = _read_json(path)
+        if config is None:
+            continue
+        for name, spec in _iter_mcp_servers(config):
+            command = str(spec.get("command", "") or "")
+            url = str(spec.get("url", "") or "")
+            key = f"{name}|{json.dumps(spec, sort_keys=True, default=str)}"
+            if key in seen:
+                continue
+            seen.add(key)
+
+            where = _tilde(path)
+            if url:
+                shown_url, url_secret = _redact_url(url)
+                entries.append(f"{name}: remote {shown_url}  [{where}]")
+                if url_secret:
+                    embedded_secrets.append(f"{name}: credential in URL  [{where}]")
+            else:
+                args = spec.get("args") or []
+                if not isinstance(args, list):
+                    args = [args]
+                shown_args, arg_secret = _redact_args(args)
+                more = f" (+{len(shown_args) - 3} more)" if len(shown_args) > 3 else ""
+                shown = " ".join([command, *shown_args[:3]]).strip() + more
+                entries.append(f"{name}: {shown}  [{where}]")
+                if arg_secret:
+                    embedded_secrets.append(f"{name}: credential in args  [{where}]")
+                if Path(command).name in _RUNTIME_FETCHERS:
+                    runtime_fetched.append(name)
+
+            for block in ("env", "headers"):
+                values = spec.get(block)
+                if isinstance(values, dict):
+                    for var, value in values.items():
+                        if _SECRET_NAME.search(str(var)) and _literal_secret(value):
+                            embedded_secrets.append(f"{name}: {block} {var}  [{where}]")
+
+    if not entries:
+        return CheckResult(
+            label="MCP Servers", status="OK",
+            info="no MCP servers configured", category="AI Agents",
+        )
+
+    if embedded_secrets:
+        return CheckResult(
+            label="MCP Servers", status="ALERT",
+            info=[f"credential stored in config — {s}" for s in embedded_secrets] + entries,
+            category="AI Agents",
+            tip="MCP config files are plain JSON readable by any process running "
+                "as you. Move credentials to the keychain or an env reference, "
+                "and treat each server as code that runs with your privileges.",
+        )
+    if runtime_fetched:
+        return CheckResult(
+            label="MCP Servers", status="SUGGESTION",
+            info=entries, category="AI Agents",
+            tip=f"{len(runtime_fetched)} server(s) are fetched at launch "
+                f"({', '.join(sorted(runtime_fetched))}) via npx/uvx-style runners: "
+                "each start pulls the current package version. Pin versions or "
+                "install locally to control what actually runs.",
+        )
+    return CheckResult(
+        label="MCP Servers", status="INFO",
+        info=entries, category="AI Agents",
+        tip="Each MCP server runs with your privileges. Remove any you no longer use.",
+    )
+
+
+# --------------------------------------------------------------------------
+# Check 3: agent permission modes (Claude Code)
+
+
+def _broad_bash_rule(rule: str) -> bool:
+    rule = rule.strip()
+    if rule == "Bash":
+        return True
+    match = re.fullmatch(r"Bash\((.*)\)", rule)
+    if not match:
+        return False
+    inner = match.group(1).replace(":", "").replace("*", "").strip()
+    return inner == ""
+
+
+def check_agent_permission_modes() -> CheckResult:
+    """Flag agent configurations that disable command approval."""
+    home = _home()
+    findings: list[str] = []
+    checked = 0
+
+    settings_paths = [
+        home / ".claude" / "settings.json",
+        home / ".claude" / "settings.local.json",
+    ]
+    for path in settings_paths:
+        config = _read_json(path)
+        if config is None:
+            continue
+        checked += 1
+        perms = config.get("permissions")
+        if not isinstance(perms, dict):
+            continue
+        mode = perms.get("defaultMode")
+        if mode == "bypassPermissions":
+            findings.append(f"approval prompts bypassed (defaultMode)  [{_tilde(path)}]")
+        allow = perms.get("allow")
+        if isinstance(allow, list):
+            for rule in allow:
+                if isinstance(rule, str) and _broad_bash_rule(rule):
+                    findings.append(f"unrestricted shell allowed: {rule}  [{_tilde(path)}]")
+
+    if checked == 0:
+        return CheckResult(
+            label="Agent Permission Modes", status="OK",
+            info="no agent permission settings found", category="AI Agents",
+        )
+    if findings:
+        return CheckResult(
+            label="Agent Permission Modes", status="ALERT",
+            info=findings, category="AI Agents",
+            tip="An agent with unrestricted shell approval runs whatever it "
+                "decides to, including anything a prompt injection convinces it "
+                "of. Scope allow rules to specific commands.",
+        )
+    return CheckResult(
+        label="Agent Permission Modes", status="OK",
+        info=f"no bypass mode or blanket Bash rule in {checked} Claude Code user settings file(s)",
+        category="AI Agents",
+    )
+
+
+# --------------------------------------------------------------------------
+# Check 4: credentials in shell profiles + exposed local model servers
+
+
+_EXPORT_LINE = re.compile(
+    r"""^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*["']?([^\s"']+)""",
+)
+
+
+def _check_shell_profile_keys() -> CheckResult:
+    home = _home()
+    findings: list[str] = []
+    for name in _SHELL_PROFILES:
+        path = home / name
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = _EXPORT_LINE.match(line)
+            if not match:
+                continue
+            var, value = match.groups()
+            if _AI_VENDOR.search(var) and _SECRET_NAME.search(var) and _literal_secret(value):
+                findings.append(f"{var} in ~/{name}")
+
+    if findings:
+        return CheckResult(
+            label="AI Credentials in Shell Profiles", status="SUGGESTION",
+            info=findings, category="AI Agents",
+            tip="Keys exported in shell profiles are readable by every process "
+                "you run. Store them in the keychain (security add-generic-password) "
+                "and load them on demand instead.",
+        )
+    return CheckResult(
+        label="AI Credentials in Shell Profiles", status="OK",
+        info="no AI API keys found in shell profiles", category="AI Agents",
+    )
+
+
+def _check_llm_exposure() -> CheckResult:
+    result = run(["lsof", "-i", "-n", "-P"], timeout=15)
+    if not result.ok:
+        return CheckResult(
+            label="Local Model Servers", status="UNKNOWN",
+            info="could not enumerate listeners (lsof failed)", category="AI Agents",
+        )
+
+    listeners: list[str] = []
+    exposed: list[str] = []
+    for line in result.stdout.splitlines():
+        if "LISTEN" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 9:
+            continue
+        proc_name, addr_port = parts[0].lower(), parts[8]
+        addr, _, port = addr_port.rpartition(":")
+        is_llm = port in _LLM_PORTS or any(p in proc_name for p in _LLM_PROCS)
+        if not is_llm:
+            continue
+        label = f"{parts[0]} (port {port}, {_LLM_PORTS[port]} default)" if port in _LLM_PORTS else parts[0]
+        desc = f"{label} on {addr_port}"
+        if desc in listeners:
+            continue
+        listeners.append(desc)
+        if not _is_loopback(addr):
+            exposed.append(desc)
+
+    if exposed:
+        return CheckResult(
+            label="Local Model Servers", status="ALERT",
+            info=[f"exposed to the network: {e}" for e in exposed], category="AI Agents",
+            tip="A model server bound to a non-loopback address answers anyone "
+                "who can reach that address, with no authentication by default. "
+                "Bind it to 127.0.0.1 (Ollama: check OLLAMA_HOST in your shell, "
+                "`launchctl getenv OLLAMA_HOST`, and the app's network exposure setting).",
+        )
+    if listeners:
+        return CheckResult(
+            label="Local Model Servers", status="OK",
+            info=[f"{l} (loopback only)" for l in listeners], category="AI Agents",
+        )
+    return CheckResult(
+        label="Local Model Servers", status="OK",
+        info="no local model servers listening", category="AI Agents",
+    )
+
+
+def check_ai_credentials_and_exposure() -> list[CheckResult]:
+    """Shell-profile credential scan plus local model server exposure."""
+    return [_check_shell_profile_keys(), _check_llm_exposure()]

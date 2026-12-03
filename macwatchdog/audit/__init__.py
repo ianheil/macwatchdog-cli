@@ -12,6 +12,12 @@ from typing import Callable
 
 from ..result import CheckResult
 from .accessibility import check_accessibility_apps
+from .ai_agents import (
+    check_agent_permission_modes,
+    check_ai_agent_inventory,
+    check_ai_credentials_and_exposure,
+    check_mcp_servers,
+)
 from .app_entitlements import check_app_privacy_capabilities
 from .authorized_keys import check_authorized_keys
 from .cron import check_cron_jobs
@@ -147,6 +153,18 @@ CHECKS: tuple[RegisteredCheck, ...] = (
     # --- Filesystem ------------------------------------------------------------
     RegisteredCheck("World-writable/Suspicious Files", check_world_writable, "Permissions",
         description="World-writable files in sensitive system directories"),
+
+    # --- AI Agents ---------------------------------------------------------------
+    # Appended after existing checks: the GUI's elevated scan addresses checks
+    # by 1-based index, so registry order above must not change.
+    RegisteredCheck("AI Agent Tools", check_ai_agent_inventory, "AI Agents",
+        description="Installed AI coding agents and local model tooling"),
+    RegisteredCheck("MCP Servers", check_mcp_servers, "AI Agents",
+        description="Configured MCP servers — runtime-fetched servers and embedded credentials"),
+    RegisteredCheck("Agent Permission Modes", check_agent_permission_modes, "AI Agents",
+        description="Claude Code user settings that disable command approval"),
+    RegisteredCheck("AI Credentials & Model Servers", check_ai_credentials_and_exposure, "AI Agents",
+        description="API keys in shell profiles; local model servers exposed to the network"),
 )
 
 
